@@ -70,10 +70,11 @@ def init_model_and_shard(
     mini_epoch_contd,
     training_mode,
     device,
-    with_ddp,
-    with_fsdp,
+    data_parallel_cfg,
     overrides={},
 ):
+    with_ddp = data_parallel_cfg["with_ddp"]
+    with_fsdp = data_parallel_cfg["with_fsdp"]
     model_creation_device = "meta" if with_ddp and with_fsdp else "cuda"
     with torch.device(model_creation_device):
         model = get_model(cf, training_mode, dataset, overrides)
@@ -97,7 +98,7 @@ def init_model_and_shard(
         model = torch.nn.parallel.DistributedDataParallel(
             model,
             broadcast_buffers=True,
-            find_unused_parameters=cf.get("ddp_find_unused_parameters", True),
+            find_unused_parameters=data_parallel_cfg.get("find_unused_parameters", True),
             gradient_as_bucket_view=True,
             bucket_cap_mb=512,
             static_graph=cf.get("ddp_static_graph", False),

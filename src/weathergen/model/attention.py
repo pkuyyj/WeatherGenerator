@@ -609,6 +609,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
         # or output of the attention layer
         dit_is_cond=False,
         attention_backend="flash",
+        context_group=None,
     ):
         super(MultiSelfAttentionHead, self).__init__()
 
@@ -668,7 +669,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
 
         self.dtype = attention_dtype
         self.te_attention = None
-        if attention_backend == "transformer_engine":
+        if attention_backend == "transformer_engine" or context_group is not None:
             if softcap != 0.0:
                 raise ValueError("Transformer Engine forecast attention requires softcap=0.")
             from transformer_engine.pytorch import DotProductAttention
@@ -680,6 +681,13 @@ class MultiSelfAttentionHead(torch.nn.Module):
                 qkv_format="bshd",
                 attn_mask_type="no_mask",
             )
+            if context_group is not None:
+                self.te_attention.set_context_parallel_group(
+                    context_group,
+                    torch.distributed.get_process_group_ranks(context_group),
+                    torch.cuda.Stream(),
+                    cp_comm_type="p2p",
+                )
         if with_flash:
             self.att = torch.nn.functional.scaled_dot_product_attention
         else:

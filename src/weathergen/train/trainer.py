@@ -54,7 +54,7 @@ from weathergen.train.utils import (
     get_batch_size_from_config,
     get_target_idxs_from_cfg,
 )
-from weathergen.utils.distributed import is_root
+from weathergen.utils.distributed import get_spatial_parallel_size, is_root
 from weathergen.utils.inference_logger import EXTRA_INFERENCE_WRITERS
 from weathergen.utils.train_logger import (
     ScalarMetricsJSONLWriter,
@@ -192,7 +192,7 @@ class Trainer(TrainerBase):
         """
         Get total, effective batch size across all DDP ranks
         """
-        return self.world_size_original * batch_size_per_gpu
+        return self.data_parallel_world_size_original * batch_size_per_gpu
 
     def _current_lrs(self) -> dict[str, float]:
         """
@@ -268,6 +268,20 @@ class Trainer(TrainerBase):
         # world_size gets overwritten by current setting during init_ddp()
         self.world_size_original = cf.get("world_size_original", cf.get("world_size", None))
         cf.world_size_original = self.world_size_original
+        spatial_cfg = cf.distributed.spatial_parallel
+        data_parallel_cfg = cf.distributed.data_parallel
+        spatial_parallel_size = get_spatial_parallel_size(spatial_cfg)
+        data_parallel_cfg.world_size = cf.world_size // spatial_parallel_size
+        spatial_parallel_size_original = spatial_cfg.get("size_original", spatial_parallel_size)
+        if self.world_size_original % spatial_parallel_size_original:
+            raise ValueError(
+                "world_size_original must be divisible by "
+                "distributed.spatial_parallel.size_original"
+            )
+        self.data_parallel_world_size_original = (
+            self.world_size_original // spatial_parallel_size_original
+        )
+        spatial_cfg.size_original = spatial_parallel_size_original
 
         self.log_grad_norms = cf.train_logging.get("log_grad_norms", False)
 
@@ -517,8 +531,7 @@ class Trainer(TrainerBase):
             mini_epoch_contd,
             self.test_cfg.training_mode,
             devices[0],
-            cf.with_ddp,
-            cf.with_fsdp,
+            cf.distributed.data_parallel,
         )
         self.reseed_per_rank(cf)
 
@@ -577,8 +590,7 @@ class Trainer(TrainerBase):
             mini_epoch_contd,
             self.training_cfg.training_mode,
             devices[0],
-            cf.with_ddp,
-            cf.with_fsdp,
+            cf.distributed.data_parallel,
         )
 
         validate_with_ema_cfg = self.validation_cfg.get("validate_with_ema")
@@ -596,15 +608,17 @@ class Trainer(TrainerBase):
                 mini_epoch_contd,
                 cf.training_config.training_mode,
                 devices[0],
-                cf.with_ddp,
-                cf.with_fsdp,
+                cf.distributed.data_parallel,
             )
             self.ema_model = EMAModel(
                 self.model,
                 meta_ema_model,
                 halflife_steps=validate_with_ema_cfg.get("ema_halflife_in_thousands", 1e-3),
                 rampup_ratio=validate_with_ema_cfg.get("ema_ramp_up_ratio", 0.09),
-                is_model_sharded=(cf.with_ddp and cf.with_fsdp),
+                is_model_sharded=(
+                    cf.distributed.data_parallel.with_ddp
+                    and cf.distributed.data_parallel.with_fsdp
+                ),
             )
 
         # model (and EMA model) are initialized: let the ranks' RNGs diverge from here
@@ -621,7 +635,7 @@ class Trainer(TrainerBase):
         # if with_fsdp then parameter count is unreliable
         if is_root():
             # ddp-wrapped model does not expose this function
-            if not cf.with_ddp:
+            if not cf.distributed.data_parallel.with_ddp:
                 self.model.print_num_parameters()
 
         kappa = self.get_batch_size_total(self.batch_size_per_gpu)
@@ -645,7 +659,7 @@ class Trainer(TrainerBase):
             LearningRateScheduler(
                 optimizer,
                 self.batch_size_per_gpu,
-                cf.world_size,
+                cf.distributed.data_parallel.world_size,
                 cf.general.istep,
                 lr_steps,
                 lr_cfg,
@@ -670,13 +684,17 @@ class Trainer(TrainerBase):
             mini_epoch_base = int(self.cf.general.istep / len(self.data_loader))
         else:
             len_per_rank = (
-                len(self.dataset) // (self.world_size_original * self.batch_size_per_gpu)
+                max(
+                    1,
+                    len(self.dataset)
+                    // (self.data_parallel_world_size_original * self.batch_size_per_gpu),
+                )
             ) * self.batch_size_per_gpu
             mini_epoch_base = int(
                 self.cf.general.istep
                 / (
                     min(len_per_rank, self.training_cfg.samples_per_mini_epoch)
-                    * self.world_size_original
+                    * self.data_parallel_world_size_original
                 )
             )
 
@@ -1075,7 +1093,10 @@ class Trainer(TrainerBase):
         maybe_sharded_sd = (
             self.model.state_dict() if self.ema_model is None else self.ema_model.state_dict()
         )
-        if self.cf.with_ddp and self.cf.with_fsdp:
+        if (
+            self.cf.distributed.data_parallel.with_ddp
+            and self.cf.distributed.data_parallel.with_fsdp
+        ):
             cpu_state_dict = {}
             for param_name, sharded_param in maybe_sharded_sd.items():
                 full_param = sharded_param.full_tensor()

@@ -11,10 +11,6 @@ from weathergen.datasets.utils import (
     vecs_to_rots,
 )
 
-# on some clusters our numpy version is pinned to be 1.x.x where the np.argsort does not
-# the stable=True argument
-numpy_argsort_args = {"stable": True} if int(np.__version__.split(".")[0]) >= 2 else {}
-
 
 def theta_phi_to_standard_coords(coords):
     thetas = ((90.0 - coords[:, 0]) / 180.0) * np.pi
@@ -116,7 +112,9 @@ def encode_times_target(times, time_win) -> torch.tensor:
     return time_tensor + 0.5
 
 
-def hpy_cell_splits(coords: torch.tensor, hl: int):
+def hpy_cell_splits(
+    coords: torch.tensor, hl: int, cell_start: int = 0, cell_end: int | None = None
+):
     """Compute nest HEALPix cell ids and a packed point order for level ``hl``.
 
     One ``np.lexsort((theta, cell_id))`` groups points by cell and orders them
@@ -130,18 +128,30 @@ def hpy_cell_splits(coords: torch.tensor, hl: int):
       counts : number of points in each of the 12 * 4**hl cells, so that
         np.split(idxs_ord, np.cumsum(counts)) recovers the per cell indices
     """
+    num_healpix_cells = 12 * 4**hl
+    cell_end = num_healpix_cells if cell_end is None else cell_end
+
     thetas, phis = theta_phi_to_standard_coords(coords)
     hpy_idxs = ang2pix(2**hl, thetas, phis, nest=True)
 
     thetas_np = thetas.numpy() if isinstance(thetas, torch.Tensor) else np.asarray(thetas)
-    idxs_ord = np.lexsort((thetas_np, hpy_idxs))
-    counts = np.bincount(hpy_idxs, minlength=12 * 4**hl)
+    in_range = (hpy_idxs >= cell_start) & (hpy_idxs < cell_end)
+    selected = np.flatnonzero(in_range)
+    local_ids = hpy_idxs[selected] - cell_start
+    idxs_ord = selected[np.lexsort((thetas_np[selected], local_ids))]
+    counts = np.bincount(local_ids, minlength=cell_end - cell_start)
 
     return idxs_ord, counts
 
 
 def hpy_splits(
-    coords: torch.Tensor, hl: int, token_size: int, pad_tokens: bool, offset_step: int = 0
+    coords: torch.Tensor,
+    hl: int,
+    token_size: int,
+    pad_tokens: bool,
+    offset_step: int = 0,
+    cell_start: int = 0,
+    cell_end: int | None = None,
 ) -> tuple[list[list[torch.Tensor]], list[list[int]]]:
     """Group points into nest HEALPix cells and split each cell into tokens.
 
@@ -161,7 +171,7 @@ def hpy_splits(
     """
 
     # TODO: split by hierarchically traversing healpix scheme
-    idxs_ord_flat, counts = hpy_cell_splits(coords, hl)
+    idxs_ord_flat, counts = hpy_cell_splits(coords, hl, cell_start, cell_end)
 
     num_cells = len(counts)
     if len(idxs_ord_flat) == 0:
@@ -214,11 +224,21 @@ def tokenize_space(
     hl,
     pad_tokens=True,
     offset_step=0,
+    cell_start=0,
+    cell_end=None,
 ):
     """Process one window into tokens"""
 
     # idx_ord_lens is length is number of tokens per healpix cell
-    idxs_ord, idxs_ord_lens = hpy_splits(rdata.coords, hl, token_size, pad_tokens, offset_step)
+    idxs_ord, idxs_ord_lens = hpy_splits(
+        rdata.coords,
+        hl,
+        token_size,
+        pad_tokens,
+        offset_step,
+        cell_start,
+        cell_end,
+    )
 
     return idxs_ord, idxs_ord_lens
 
@@ -228,14 +248,17 @@ def tokenize_spacetime(
     token_size,
     hl,
     pad_tokens=True,
+    cell_start=0,
+    cell_end=None,
 ):
     """Tokenize respecting an intrinsic time step in the data, i.e. each time step is tokenized
     separately
     """
 
     num_healpix_cells = 12 * 4**hl
-    idxs_cells = [[] for _ in range(num_healpix_cells)]
-    idxs_cells_lens = [[] for _ in range(num_healpix_cells)]
+    cell_end = num_healpix_cells if cell_end is None else cell_end
+    idxs_cells = [[] for _ in range(cell_end - cell_start)]
+    idxs_cells_lens = [[] for _ in range(cell_end - cell_start)]
 
     offset_step = 0
     t_unique = np.unique(rdata.datetimes)
@@ -247,7 +270,15 @@ def tokenize_spacetime(
         rdata_cur = IOReaderData(
             rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
         )
-        idxs_cur, idxs_cur_lens = tokenize_space(rdata_cur, token_size, hl, pad_tokens, offset_step)
+        idxs_cur, idxs_cur_lens = tokenize_space(
+            rdata_cur,
+            token_size,
+            hl,
+            pad_tokens,
+            offset_step,
+            cell_start,
+            cell_end,
+        )
 
         # collect data for all time steps
         idxs_cells = [t + tc for t, tc in zip(idxs_cells, idxs_cur, strict=True)]

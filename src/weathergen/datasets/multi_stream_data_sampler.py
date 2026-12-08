@@ -34,7 +34,7 @@ from weathergen.datasets.utils import (
 )
 from weathergen.readers_extra.registry import get_extra_reader
 from weathergen.train.utils import Stage, get_batch_size_from_config
-from weathergen.utils.distributed import is_root
+from weathergen.utils.distributed import SpatialParallelContext, is_root
 from weathergen.utils.io_timing import io_timer
 from weathergen.utils.utils import is_stream_diagnostic, is_stream_forcing
 
@@ -109,16 +109,33 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
 
         self.mini_epoch = 0
         self.mask_value = 0.0
-        self.rank = cf.rank
-        self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
         self.repeat_data = cf.data_loading.get("repeat_data_in_mini_epoch", False)
 
         # initialise healpix
         self.healpix_level = cf.healpix_level
         self.num_healpix_cells = 12 * 4**self.healpix_level
+        # Ranks in one spatial group must consume the same batch. Data
+        # parallelism therefore operates across groups, not individual ranks.
+        self.spatial_parallel = SpatialParallelContext.from_config(
+            cf,
+            self.num_healpix_cells,
+        )
         self.masker = Masker(cf.healpix_level, stage, cf.streams, self.mode_cfg)
-        self.tokenizer = TokenizerMasking(cf.healpix_level, self.masker)
+        self.tokenizer = TokenizerMasking(
+            cf.healpix_level,
+            self.masker,
+            self.spatial_parallel.cell_start,
+            self.spatial_parallel.cell_end,
+        )
+        if self.spatial_parallel.size > 1:
+            logger.info(
+                "Spatial rank %d/%d constructs source HEALPix cells [%d, %d)",
+                self.spatial_parallel.rank,
+                self.spatial_parallel.size,
+                self.spatial_parallel.cell_start,
+                self.spatial_parallel.cell_end,
+            )
 
         forecast_cfg = FORECAST_DEFAULTS | OmegaConf.to_object(mode_cfg.get("forecast", {}))
         self.output_offset = forecast_cfg["offset"]
@@ -220,11 +237,11 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         # also account for num_workers so per-worker slice is a multiple of batch_size,
         # preventing the range-loop in __iter__ from yielding extra batches via ceiling division
         effective_workers = max(1, self.num_workers)
-        self.len = ((epoch_len // self.world_size) // (self.batch_size * effective_workers)) * (
+        self.len = ((epoch_len // self.spatial_parallel.ddp_world_size) // (self.batch_size * effective_workers)) * (
             self.batch_size * effective_workers
         )
 
-        n_duplicates = self.len * self.world_size - available_samples
+        n_duplicates = self.len * self.spatial_parallel.ddp_world_size - available_samples
         if not self.repeat_data:
             assert n_duplicates <= 0
 
@@ -314,7 +331,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         worker_id = worker_info.id + 1 if worker_info is not None else 0
         entropy = [
             int(self.data_loader_rng_seed),
-            int(self.rank),
+            int(self.spatial_parallel.ddp_rank),
             worker_id,
             self.mini_epoch,
             self._num_rng_resets,
@@ -593,6 +610,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             num_steps_input,
             num_output_steps,
             self.num_healpix_cells,
+            source_num_healpix_cells=self.spatial_parallel.local_num_cells,
         )
 
         sname = stream_info["name"]
@@ -817,13 +835,15 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             # tokenize windows
             # *_tokens = [ (cells_idx, cells_idx_lens), ... ] with length = #time_steps
             with io_timer(stream_name, "tokenize input windows"):
-                input_tokens = self.tokenizer.get_tokens_windows(stream_info, input_data, True)
+                input_tokens = self.tokenizer.get_tokens_windows(
+                    stream_info, input_data, True, local_source=True
+                )
             with io_timer(stream_name, "tokenize output windows"):
                 output_tokens = self.tokenizer.get_tokens_windows(stream_info, output_data, False)
             if self.teacher_time_offset > 0:
                 with io_timer(stream_name, "tokenize teacher windows"):
                     input_tokens_target = self.tokenizer.get_tokens_windows(
-                        stream_info, input_data_target, True
+                        stream_info, input_data_target, True, local_source=True
                     )
                     output_tokens_target = self.tokenizer.get_tokens_windows(
                         stream_info, output_data_target, False
@@ -937,7 +957,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 # student teacher has no classical targets
                 mode = self.mode_cfg.get("training_mode")
                 with_targets = self.mode_cfg.get("with_targets", True)
-                not_valid = batch.sources_empty() or batch.is_nan()
+                not_valid = (self.spatial_parallel.size == 1 and batch.sources_empty()) or batch.is_nan()
                 if with_targets and "masking" in mode:
                     not_valid = not_valid or batch.targets_empty()
 
@@ -953,7 +973,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         return self.len
 
     def worker_workset(self):
-        local_start, local_end = self.rank * self.len, (self.rank + 1) * self.len
+        local_start = self.spatial_parallel.ddp_rank * self.len
+        local_end = (self.spatial_parallel.ddp_rank + 1) * self.len
 
         worker_info = torch.utils.data.get_worker_info()
 
@@ -970,7 +991,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             if worker_info.id + 1 == worker_info.num_workers:
                 iter_end = local_end
             logger.info(
-                f"{self.rank}::{worker_info.id}"
+                f"{self.spatial_parallel.ddp_rank}::{worker_info.id}"
                 + f" : dataset [{local_start},{local_end}) : [{iter_start},{iter_end})"
             )
 
